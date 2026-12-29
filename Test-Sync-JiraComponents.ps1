@@ -26,6 +26,8 @@ function Reset-Fixture {
         hiddenRequestTypes = @()
         missingGroupIds = @()
         issueCounts = @{ '3' = 0; '5' = 2; '9' = 0 }
+        issueCountReads = @{}
+        changedIssueCounts = @{}
         requests = @()
         writes = @()
         failPath = ''
@@ -122,7 +124,16 @@ function Invoke-WebRequest {
         elseif ($path -match '^/rest/api/3/component/(\d+)/relatedIssueCounts$') {
             $id = $Matches[1]
             if (-not $global:JiraSyncTestFixture.issueCounts.ContainsKey($id)) { throw "Unexpected component count request: $id" }
-            $result = @{ issueCount = $global:JiraSyncTestFixture.issueCounts[$id] }
+            if (-not $global:JiraSyncTestFixture.issueCountReads.ContainsKey($id)) {
+                $global:JiraSyncTestFixture.issueCountReads[$id] = 0
+            }
+            $global:JiraSyncTestFixture.issueCountReads[$id]++
+            $issueCount = $global:JiraSyncTestFixture.issueCounts[$id]
+            if ($global:JiraSyncTestFixture.issueCountReads[$id] -gt 1 -and
+                $global:JiraSyncTestFixture.changedIssueCounts.ContainsKey($id)) {
+                $issueCount = $global:JiraSyncTestFixture.changedIssueCounts[$id]
+            }
+            $result = @{ issueCount = $issueCount }
         }
         elseif ($path -match '^/rest/api/3/project/ESDAPP/component\?startAt=(\d+)&maxResults=50$') {
             $start = [int] $Matches[1]
@@ -192,32 +203,31 @@ function Assert-True {
 
 Reset-Fixture
 $output = @(Run-Sync -DryRun 6>&1 | ForEach-Object { "$_" })
-foreach ($line in @('=== Customer request types: ===', '=== Work types: ===', '=== Customer request types missing matching work types: ===', '=== Customer request types with matching work types: ===', '=== Syncing ===', 'DEF: (not a service project)')) {
+foreach ($line in @('Mode: DRY RUN - no changes will be made', 'Sources: ABC, DEF | Target: ESDAPP', '=== Eligible request types: ===', '=== Excluded request types: ===', '=== Planned component changes: ===', '=== Dry-run summary: ===', 'DEF: (not a service project)')) {
     Assert-True ($output -contains $line) "Missing expected request type output: $line"
 }
-$crtStart = [Array]::IndexOf([string[]] $output, '=== Customer request types: ===')
-$workStart = [Array]::IndexOf([string[]] $output, '=== Work types: ===')
-$invalidStart = [Array]::IndexOf([string[]] $output, '=== Customer request types missing matching work types: ===')
-Assert-True ($output[$crtStart + 1] -eq '(use -Verbose to display all items)') 'Raw request types must be hidden by default.'
-Assert-True ($output[$workStart + 1] -eq '(use -Verbose to display all items)') 'Raw work types must be hidden by default.'
-Assert-True ($output[$invalidStart + 1] -eq 'ABC:Missing') 'Unmatched request types must be listed as invalid.'
-Assert-True ($output -contains 'DRY RUN CREATE  ABC:New') 'A case-insensitive work type prefix must make a request type valid.'
-Assert-True ($output -contains 'DRY RUN RESTORE ABC:Returnzzz -> ABC:Return') 'A longer matching work type must restore the request type component.'
-$syncStart = [Array]::IndexOf([string[]] $output, '=== Syncing ===')
-Assert-True ($syncStart -ge 0 -and $syncStart -lt [Array]::IndexOf([string[]] $output, 'DRY RUN CREATE  ABC:New')) 'The Syncing section must precede component actions.'
+Assert-True ($output -notcontains '=== Work types: ===' -and $output -notcontains 'KEEP    ABC:Bug (unchanged)') 'Raw work types and unchanged components must be hidden by default.'
+Assert-True ($output -contains 'ABC:Missing [4]' -and $output -contains "  Reason: Associated work type ID '99999' is absent from fetched project work types") 'Unmatched request types must show their ID and missing-association reason.'
+Assert-True ($output -contains 'CREATE  ABC:New') 'A case-insensitive work type prefix must make a request type valid.'
+Assert-True ($output -contains 'RESTORE ABC:Returnzzz -> ABC:Return') 'A longer matching work type must restore the request type component.'
+$syncStart = [Array]::IndexOf([string[]] $output, '=== Planned component changes: ===')
+Assert-True ($syncStart -ge 0 -and $syncStart -lt [Array]::IndexOf([string[]] $output, 'CREATE  ABC:New')) 'The plan section must precede component actions.'
+foreach ($line in @('Request types: 3 eligible records, 1 excluded records', 'Desired components: 3 unique names', 'Planned: 1 create, 1 restore, 3 retire', 'Unchanged: 1', 'No changes made.')) {
+    Assert-True ($output -contains $line) "Incorrect dry-run summary: $line"
+}
 $requestPaths = $global:JiraSyncTestFixture.requests
 $lastRequestType = [Array]::FindLastIndex([string[]] $requestPaths, [Predicate[string]] { param($value) $value -like '*requesttype?*' })
 $firstWorkType = [Array]::FindIndex([string[]] $requestPaths, [Predicate[string]] { param($value) $value -like '*issuetype/project?*' })
 Assert-True ($lastRequestType -ge 0 -and $firstWorkType -gt $lastRequestType) 'All request types must be fetched before work types.'
 Assert-True (@($requestPaths | Where-Object { $_ -like '*projectKey%3ADEF/requesttype*' }).Count -eq 0) 'Non-service projects must not request customer request types.'
 Assert-True ($global:JiraSyncTestFixture.writes.Count -eq 0) 'Dry run made write requests.'
-$verboseOutput = @(Run-Sync -DryRun -ShowDetails 6>&1 | ForEach-Object { "$_" })
-$crtStart = [Array]::IndexOf([string[]] $verboseOutput, '=== Customer request types: ===')
-$workStart = [Array]::IndexOf([string[]] $verboseOutput, '=== Work types: ===')
-$invalidStart = [Array]::IndexOf([string[]] $verboseOutput, '=== Customer request types missing matching work types: ===')
-Assert-True (($verboseOutput[($crtStart + 1)..($workStart - 1)] -contains 'ABC:New') -and
-    ($verboseOutput[($workStart + 1)..($invalidStart - 1)] -contains 'ABC:new Task')) 'Verbose mode must display both raw lists in their sections.'
-Run-Sync
+$verboseOutput = @(Run-Sync -DryRun -ShowDetails 4>&1 6>&1 | ForEach-Object { "$_" })
+Assert-True ($verboseOutput -contains 'ABC:New [2] -> new Task [2] | Hidden: False' -and
+    $verboseOutput -contains 'ABC:2 - new Task' -and
+    $verboseOutput -contains 'KEEP    ABC:Bug (unchanged)') 'Verbose mode must display mappings, raw work types, and unchanged components.'
+$output = @(Run-Sync 6>&1 | ForEach-Object { "$_" })
+Assert-True ($output -contains 'CREATED  ABC:New' -and $output -contains 'RESTORED ABC:Returnzzz -> ABC:Return') 'Live output must report successful actions.'
+Assert-True ($output -contains 'Completed: 1 create, 1 restore, 3 retire' -and $output -contains 'Synchronization completed successfully.') 'Live summary must count completed changes.'
 $names = @($global:JiraSyncTestFixture.components | ForEach-Object { $_.name })
 foreach ($name in @('ABC:Bug', 'ABC:New', 'ABC:Return', 'ABC:Oldzzz', 'ABC:Alreadyzzz', 'ABC:Missingzzz', 'DEF:Taskzzz', 'OTHER:Old')) {
     Assert-True ($names -contains $name) "Missing expected component: $name"
@@ -225,21 +235,22 @@ foreach ($name in @('ABC:Bug', 'ABC:New', 'ABC:Return', 'ABC:Oldzzz', 'ABC:Alrea
 Assert-True ($names -notcontains 'ABC:new Task' -and $names -notcontains 'ABC:Return Epic') 'Work type names must not be used as component names.'
 Assert-True ($global:JiraSyncTestFixture.writes.Count -eq 5) 'Expected one create, one restore, and three retirements.'
 $global:JiraSyncTestFixture.writes = @()
-Run-Sync
+$output = @(Run-Sync 6>&1 | ForEach-Object { "$_" })
 Assert-True ($global:JiraSyncTestFixture.writes.Count -eq 0) 'A second synchronization was not idempotent.'
+Assert-True ($output -contains '(no changes needed)' -and $output -contains 'Completed: 0 create, 0 restore, 0 retire') 'An idempotent run must report no changes.'
 
 Reset-Fixture
 $global:JiraSyncTestFixture.hiddenRequestTypes = @('ABC:Bug', 'ABC:New', 'ABC:Return', 'ABC:Missing')
 $output = @(Run-Sync -DryRun -ShowDetails 6>&1 | ForEach-Object { "$_" })
-$workStart = [Array]::IndexOf([string[]] $output, '=== Work types: ===')
-$validStart = [Array]::IndexOf([string[]] $output, '=== Customer request types with matching work types: ===')
-$syncStart = [Array]::IndexOf([string[]] $output, '=== Syncing ===')
-Assert-True ($output[0..($workStart - 1)] -contains 'ABC:Bug (hidden from portal; excluded from sync)') 'Verbose request type list must label hidden types.'
-Assert-True ($output[($validStart + 1)..($syncStart - 1)] -contains 'ABC:New (hidden from portal; excluded from sync)') 'Matched hidden types must be labeled in the valid section.'
-Assert-True ($output -contains 'ABC:Missing (hidden from portal; excluded from sync)') 'Hidden types without matching work types must be labeled.'
-Assert-True ($output -contains 'DRY RUN RETIRE ABC:Bug -> ABC:Bugzzz') 'An existing component for a hidden type must be retired.'
-Assert-True (-not ($output -contains 'DRY RUN CREATE  ABC:New') -and
-    -not ($output -contains 'DRY RUN RESTORE ABC:Returnzzz -> ABC:Return')) 'Hidden types must not be created or restored.'
+$validStart = [Array]::IndexOf([string[]] $output, '=== Eligible request types: ===')
+Assert-True ($output[$validStart + 1] -eq '(none)') 'Hidden types must not be listed as eligible.'
+Assert-True ($output -contains 'ABC:New [2]' -and $output -contains '  Reason: Hidden from portal') 'Hidden matched records must be reported as excluded.'
+$missingStart = [Array]::IndexOf([string[]] $output, 'ABC:Missing [4]')
+Assert-True ($output[$missingStart + 1] -eq '  Reason: Hidden from portal' -and
+    $output[$missingStart + 2] -like '*absent from fetched project work types') 'All exclusion reasons must be shown for a hidden unmatched type.'
+Assert-True ($output -contains 'RETIRE  ABC:Bug -> ABC:Bugzzz') 'An existing component for a hidden type must be retired.'
+Assert-True (-not ($output -contains 'CREATE  ABC:New') -and
+    -not ($output -contains 'RESTORE ABC:Returnzzz -> ABC:Return')) 'Hidden types must not be created or restored.'
 Run-Sync
 $names = @($global:JiraSyncTestFixture.components | ForEach-Object { $_.name })
 Assert-True ($names -contains 'ABC:Bugzzz' -and $names -contains 'ABC:Returnzzz' -and $names -notcontains 'ABC:New') 'Hidden types must be excluded from synchronization.'
@@ -251,9 +262,9 @@ Assert-True ($names -contains 'ABC:Bug' -and $names -contains 'ABC:Return' -and 
 Reset-Fixture
 $global:JiraSyncTestFixture.hiddenRequestTypes = @('ABC:New')
 $output = @(Run-Sync -DryRun 6>&1 | ForEach-Object { "$_" })
-Assert-True ($output -contains 'ABC:New (hidden from portal; excluded from sync)') 'Hidden types must be labeled without verbose mode.'
-Assert-True ($output -notcontains 'DRY RUN CREATE  ABC:New' -and
-    $output -contains 'DRY RUN RESTORE ABC:Returnzzz -> ABC:Return') 'Hidden types must not prevent visible types from syncing.'
+Assert-True ($output -contains 'ABC:New [2]' -and $output -contains '  Reason: Hidden from portal') 'Hidden types must be labeled without verbose mode.'
+Assert-True ($output -notcontains 'CREATE  ABC:New' -and
+    $output -contains 'RESTORE ABC:Returnzzz -> ABC:Return') 'Hidden types must not prevent visible types from syncing.'
 
 Reset-Fixture
 $global:JiraSyncTestFixture.missingGroupIds = @('ABC:Bug')
@@ -273,10 +284,10 @@ foreach ($reverse in @($false, $true)) {
     $global:JiraSyncTestFixture.requestTypeRecords.ABC = $records
     $global:JiraSyncTestFixture.components += [pscustomobject]@{ id = '8'; name = 'ABC:Move Request' }
     $output = @(Run-Sync -DryRun 6>&1 | ForEach-Object { "$_" })
-    Assert-True ($output -contains 'ABC:Move Request (ESD: Non-Submittable; excluded from sync)') 'Non-submittable associations must be reported as excluded.'
-    Assert-True ($output -contains 'ABC:Move Request (hidden from portal; excluded from sync)') 'The hidden duplicate must be evaluated independently.'
-    Assert-True ($output -contains 'DRY RUN RETIRE ABC:Move Request -> ABC:Move Requestzzz') 'Ineligible duplicates must retire the component regardless of ordering.'
-    Run-Sync
+    Assert-True ($output -contains 'ABC:Move Request [7242]' -and $output -contains '  Reason: Associated work type is ESD: Non-Submittable') 'Non-submittable associations must be reported as excluded.'
+    Assert-True ($output -contains 'ABC:Move Request [6084]' -and $output -contains '  Reason: Hidden from portal') 'The hidden duplicate must be evaluated independently.'
+    Assert-True ($output -contains 'RETIRE  ABC:Move Request -> ABC:Move Requestzzz') 'Ineligible duplicates must retire the component regardless of ordering.'
+    $output = @(Run-Sync 6>&1 | ForEach-Object { "$_" })
     $names = @($global:JiraSyncTestFixture.components | ForEach-Object { $_.name })
     Assert-True ($names -contains 'ABC:Move Requestzzz' -and $names -notcontains 'ABC:Move Request') 'Ineligible duplicate request types must not keep an active component.'
 
@@ -285,10 +296,11 @@ foreach ($reverse in @($false, $true)) {
         @{ id = '8001'; name = 'Move Request'; issueTypeId = '2'; groupIds = @('12') }
     )
     $global:JiraSyncTestFixture.writes = @()
-    Run-Sync
+    $output = @(Run-Sync 6>&1 | ForEach-Object { "$_" })
     $names = @($global:JiraSyncTestFixture.components | ForEach-Object { $_.name })
     Assert-True ($names -contains 'ABC:Move Request' -and $names -notcontains 'ABC:Move Requestzzz') 'One eligible duplicate must restore the component, even across pages.'
     Assert-True ($global:JiraSyncTestFixture.writes.Count -eq 1) 'Eligible duplicates must produce only one component action.'
+    Assert-True ($output -contains 'Request types: 2 eligible records, 2 excluded records' -and $output -contains 'Desired components: 1 unique names') 'Summary must distinguish records from deduplicated component names.'
 }
 
 Reset-Fixture
@@ -296,7 +308,8 @@ $global:JiraSyncTestFixture.requestTypeRecords.ABC = @(
     @{ id = '10'; name = 'Bug'; issueTypeId = '2'; groupIds = @('12') }
 )
 $output = @(Run-Sync -DryRun 6>&1 | ForEach-Object { "$_" })
-Assert-True ($output -contains 'DRY RUN RETIRE ABC:Bug -> ABC:Bugzzz') 'An unrelated matching work type must not validate the actual association.'
+Assert-True ($output -contains 'RETIRE  ABC:Bug -> ABC:Bugzzz' -and
+    $output -contains "  Reason: Associated work type 'new Task' does not start with the request-type name") 'An unrelated matching work type must not validate the actual association.'
 
 Reset-Fixture
 $global:JiraSyncTestFixture.types['1'] = @('ESD: Non-Submittable Task', 'ESD: Non-Submittable')
@@ -304,7 +317,7 @@ $global:JiraSyncTestFixture.requestTypeRecords.ABC = @(
     @{ id = '10'; name = 'ESD: Non-Submittable'; issueTypeId = '2'; groupIds = @('12') }
 )
 $output = @(Run-Sync -DryRun 6>&1 | ForEach-Object { "$_" })
-Assert-True ($output -notcontains 'DRY RUN CREATE  ABC:ESD: Non-Submittable') 'Non-submittable must be excluded even if its name matches the request type.'
+Assert-True ($output -notcontains 'CREATE  ABC:ESD: Non-Submittable') 'Non-submittable must be excluded even if its name matches the request type.'
 
 foreach ($missingProperty in @('id', 'issueTypeId')) {
     Reset-Fixture
@@ -333,9 +346,10 @@ Assert-True ($global:JiraSyncTestFixture.writes.Count -eq 0) 'A stale-name confl
 
 Reset-Fixture
 $global:JiraSyncTestFixture.types['1'] = @()
-$output = @(Run-Sync 6>&1 | ForEach-Object { "$_" })
-$invalidStart = [Array]::IndexOf([string[]] $output, '=== Customer request types missing matching work types: ===')
-Assert-True ($output[$invalidStart + 1] -eq 'ABC:Bug') 'All request types must be invalid if the source has no work types.'
+$output = @(Run-Sync 3>&1 6>&1 | ForEach-Object { "$_" })
+$invalidStart = [Array]::IndexOf([string[]] $output, '=== Excluded request types: ===')
+Assert-True ($output[$invalidStart + 1] -eq 'ABC:Bug [1]') 'All request types must be invalid if the source has no work types.'
+Assert-True (@($output | Where-Object { $_ -like "Source 'ABC' has zero eligible request types;*" }).Count -eq 1) 'An empty desired source with retirements must warn.'
 $names = @($global:JiraSyncTestFixture.components | ForEach-Object { $_.name })
 Assert-True ($names -contains 'ABC:Bugzzz' -and $names -contains 'ABC:Missingzzz') 'Components for a source with no work types must be retired.'
 
@@ -343,14 +357,14 @@ Reset-Fixture
 $global:JiraSyncTestFixture.requestTypes.ABC = @('Bug Task')
 $global:JiraSyncTestFixture.types['1'] = @('Bug')
 $output = @(Run-Sync -DryRun 6>&1 | ForEach-Object { "$_" })
-$invalidStart = [Array]::IndexOf([string[]] $output, '=== Customer request types missing matching work types: ===')
-Assert-True ($output[$invalidStart + 1] -eq 'ABC:Bug Task') 'A shorter work type must not validate a longer request type.'
-Assert-True ($output -contains 'DRY RUN RETIRE ABC:Bug -> ABC:Bugzzz') 'A source with only invalid request types must retire its components.'
+$invalidStart = [Array]::IndexOf([string[]] $output, '=== Excluded request types: ===')
+Assert-True ($output[$invalidStart + 1] -eq 'ABC:Bug Task [1]') 'A shorter work type must not validate a longer request type.'
+Assert-True ($output -contains 'RETIRE  ABC:Bug -> ABC:Bugzzz') 'A source with only invalid request types must retire its components.'
 
 Reset-Fixture
 $global:JiraSyncTestFixture.requestTypes.ABC = @('Bug')
 $output = @(Run-Sync -DryRun 6>&1 | ForEach-Object { "$_" })
-$invalidStart = [Array]::IndexOf([string[]] $output, '=== Customer request types missing matching work types: ===')
+$invalidStart = [Array]::IndexOf([string[]] $output, '=== Excluded request types: ===')
 Assert-True ($output[$invalidStart + 1] -eq '(none)') 'An entirely valid request type list must report no invalid entries.'
 
 Reset-Fixture
@@ -368,11 +382,28 @@ Assert-True $failed 'A source API failure must be surfaced.'
 Assert-True ($global:JiraSyncTestFixture.writes.Count -eq 0) 'A source API failure caused writes.'
 
 Reset-Fixture
+$global:JiraSyncTestFixture.failPath = '/rest/api/3/component/3'
+$failureOutput = @()
+$failed = $false
+try {
+    Run-Sync 6>&1 | ForEach-Object { $failureOutput += "$_" }
+}
+catch { $failed = $_.Exception.Message -like '*Simulated API failure*' }
+Assert-True $failed 'A component write failure must remain terminating.'
+Assert-True ($failureOutput -contains 'CREATED  ABC:New' -and
+    $failureOutput -contains 'Failed action: RESTORE ABC:Returnzzz' -and
+    $failureOutput -contains 'Completed: 1 create, 0 restore, 0 retire') 'A failed run must identify the failed action and accurately report partial completion.'
+Assert-True ($failureOutput -notcontains 'RESTORED ABC:Returnzzz -> ABC:Return' -and
+    $failureOutput -notcontains '=== Synchronization summary: ===' -and
+    $failureOutput -notcontains 'Synchronization completed successfully.') 'A failed action must not emit completion or success output.'
+Assert-True ($global:JiraSyncTestFixture.writes.Count -eq 1) 'A write failure must stop further changes.'
+
+Reset-Fixture
 $global:JiraSyncTestFixture.projectTypes.DEF = 'service_desk'
 $global:JiraSyncTestFixture.requestTypes.DEF = @('Report an issue')
 $global:JiraSyncTestFixture.types['2'] = @('Report an issue Task')
 $output = @(Run-Sync -DryRun 6>&1 | ForEach-Object { "$_" })
-Assert-True ($output -contains 'DEF:Report an issue') 'Each service project must list its request types.'
+Assert-True ($output -contains 'DEF:Report an issue [1]') 'Each service project must list its request types.'
 $requestPaths = $global:JiraSyncTestFixture.requests
 $lastRequestType = [Array]::FindLastIndex([string[]] $requestPaths, [Predicate[string]] { param($value) $value -like '*requesttype?*' })
 $firstWorkType = [Array]::FindIndex([string[]] $requestPaths, [Predicate[string]] { param($value) $value -like '*issuetype/project?*' })
@@ -382,15 +413,21 @@ Reset-Fixture
 $global:JiraSyncTestFixture.projectTypes.DEF = 'service_desk'
 $global:JiraSyncTestFixture.requestTypes.DEF = @('Bug')
 $output = @(Run-Sync -DryRun 6>&1 | ForEach-Object { "$_" })
-$invalidStart = [Array]::IndexOf([string[]] $output, '=== Customer request types missing matching work types: ===')
-Assert-True ($output[$invalidStart + 2] -eq 'DEF:Bug') 'A work type from another source must not validate a request type.'
+Assert-True ($output -contains 'DEF:Bug [1]' -and $output -notcontains 'CREATE  DEF:Bug') 'A work type from another source must not validate a request type.'
 
 Reset-Fixture
 $global:JiraSyncTestFixture.requestTypes.ABC = @()
 $output = @(Run-Sync -DryRun 6>&1 | ForEach-Object { "$_" })
 Assert-True ($output -contains 'ABC: (no accessible customer request types)') 'An empty request type list must be reported.'
 Assert-True (@($global:JiraSyncTestFixture.requests | Where-Object { $_ -like '*issuetype/project?*' }).Count -gt 0) 'An empty request type list must not block work types.'
-Assert-True ($output -contains 'DRY RUN RETIRE ABC:Bug -> ABC:Bugzzz') 'A source with no request types must retire its components.'
+Assert-True ($output -contains 'RETIRE  ABC:Bug -> ABC:Bugzzz') 'A source with no request types must retire its components.'
+
+Reset-Fixture
+$global:JiraSyncTestFixture.requestTypes.ABC = @()
+$global:JiraSyncTestFixture.components = @()
+$output = @(Run-Sync -DryRun 3>&1 6>&1 | ForEach-Object { "$_" })
+Assert-True (@($output | Where-Object { $_ -like '*zero eligible request types*' }).Count -eq 0 -and
+    $output -contains 'Planned: 0 create, 0 restore, 0 retire') 'An empty source without retirements must not emit a retirement warning.'
 
 Reset-Fixture
 $global:JiraSyncTestFixture.failPath = '/rest/servicedeskapi/servicedesk/projectKey%3AABC/requesttype?start=2&limit=50'
@@ -404,12 +441,14 @@ Reset-Fixture
 $global:JiraSyncTestFixture.components += [pscustomobject]@{ id = '8'; name = 'zzzPrefix' }
 $global:JiraSyncTestFixture.components += [pscustomobject]@{ id = '9'; name = 'OTHER:RetiredZZZ' }
 $output = @(Run-Cleanup -DryRun 6>&1 | ForEach-Object { "$_" })
-Assert-True ($output -contains 'DRY RUN DELETE  ABC:Returnzzz') 'Dry-run cleanup must report unreferenced stale components.'
-Assert-True ($output -contains 'SKIP    ABC:Alreadyzzz (2 related issues)') 'Referenced components must be reported and skipped.'
-Assert-True ($output -contains 'DRY RUN DELETE  OTHER:RetiredZZZ') 'Cleanup must match the suffix case-insensitively across sources.'
+Assert-True ($output -contains 'DELETE  ABC:Returnzzz') 'Dry-run cleanup must report unreferenced stale components.'
+Assert-True ($output -contains 'KEEP    ABC:Alreadyzzz (2 related issues)') 'Referenced components must be reported and skipped.'
+Assert-True ($output -contains 'DELETE  OTHER:RetiredZZZ') 'Cleanup must match the suffix case-insensitively across sources.'
+Assert-True ($output -contains '=== Dry-run cleanup summary: ===' -and $output -contains 'Planned: 2 delete' -and $output -contains 'Retained: 1' -and $output -contains 'No changes made.') 'Cleanup dry-run summary must report planned and retained counts.'
 Assert-True ($global:JiraSyncTestFixture.writes.Count -eq 0) 'Dry-run cleanup must not delete components.'
 Assert-True (@($global:JiraSyncTestFixture.requests | Where-Object { $_ -like '*issuetype/project?*' -or $_ -like '*servicedeskapi*' }).Count -eq 0) 'Cleanup must not fetch source types.'
-Run-Cleanup
+$output = @(Run-Cleanup 6>&1 | ForEach-Object { "$_" })
+Assert-True ($output -contains 'DELETED ABC:Returnzzz' -and $output -contains 'Completed: 2 delete' -and $output -contains 'Cleanup completed successfully.') 'Cleanup must report confirmed deletions and completed counts.'
 $names = @($global:JiraSyncTestFixture.components | ForEach-Object { $_.name })
 Assert-True ($names -notcontains 'ABC:Returnzzz' -and $names -notcontains 'OTHER:RetiredZZZ') 'Unreferenced stale components must be deleted.'
 Assert-True ($names -contains 'ABC:Alreadyzzz' -and $names -contains 'zzzPrefix' -and $names -contains 'ABC:Bug') 'Cleanup must preserve referenced, prefix-only, and active components.'
@@ -417,6 +456,43 @@ Assert-True ($global:JiraSyncTestFixture.writes.Count -eq 2) 'Cleanup must delet
 $global:JiraSyncTestFixture.writes = @()
 Run-Cleanup
 Assert-True ($global:JiraSyncTestFixture.writes.Count -eq 0) 'Repeated cleanup must not delete referenced components.'
+
+Reset-Fixture
+$global:JiraSyncTestFixture.changedIssueCounts['3'] = 1
+$output = @(Run-Cleanup 6>&1 | ForEach-Object { "$_" })
+Assert-True ($output -contains 'DELETE  ABC:Returnzzz' -and
+    $output -contains 'KEEP    ABC:Returnzzz (1 related issues; changed since planning)' -and
+    $output -contains 'Completed: 0 delete' -and $output -contains 'Retained: 2') 'Cleanup must recheck references and report a changed plan accurately.'
+Assert-True ($global:JiraSyncTestFixture.writes.Count -eq 0) 'A newly referenced component must not be deleted.'
+
+Reset-Fixture
+$global:JiraSyncTestFixture.components += [pscustomobject]@{ id = '9'; name = 'OTHER:RetiredZZZ' }
+$global:JiraSyncTestFixture.failPath = '/rest/api/3/component/9'
+$failureOutput = @()
+$failed = $false
+try {
+    Run-Cleanup 6>&1 | ForEach-Object { $failureOutput += "$_" }
+}
+catch { $failed = $_.Exception.Message -like '*Simulated API failure*' }
+Assert-True $failed 'Cleanup write failures must remain terminating.'
+Assert-True ($failureOutput -contains 'DELETED ABC:Returnzzz' -and
+    $failureOutput -contains 'Failed action: DELETE OTHER:RetiredZZZ' -and
+    $failureOutput -contains 'Completed: 1 delete | Retained: 1') 'Cleanup failures must report partial completion and the failed action.'
+Assert-True ($failureOutput -notcontains 'DELETED OTHER:RetiredZZZ' -and
+    $failureOutput -notcontains '=== Cleanup summary: ===' -and
+    $failureOutput -notcontains 'Cleanup completed successfully.') 'Failed cleanup must not emit success output.'
+
+Reset-Fixture
+$global:JiraSyncTestFixture.changedIssueCounts['3'] = -1
+$failureOutput = @()
+$failed = $false
+try {
+    Run-Cleanup 6>&1 | ForEach-Object { $failureOutput += "$_" }
+}
+catch { $failed = $_.Exception.Message -like '*invalid issue count*' }
+Assert-True $failed 'Invalid counts during cleanup rechecking must fail explicitly.'
+Assert-True ($failureOutput -contains 'Failed action: CHECK RELATED ISSUES ABC:Returnzzz' -and
+    $failureOutput -notcontains 'DELETED ABC:Returnzzz' -and $global:JiraSyncTestFixture.writes.Count -eq 0) 'A failed recheck must identify the check, not claim a deletion.'
 
 Reset-Fixture
 $global:JiraSyncTestFixture.issueCounts['5'] = -1

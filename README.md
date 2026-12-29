@@ -41,9 +41,12 @@ The script reads the accessible customer request types for each source Jira
 Service Management project as `<project key>:<request type>`. Non-service
 projects are reported and skipped for this list. Access to each service desk
 is required; Jira may omit restricted request types for users who are not
-administrators. Use `-Verbose` to display the full request type and work type
-lists. The matched request types and request types missing matching work types
-are always displayed.
+administrators. Eligible and excluded request types are displayed separately
+with their IDs. Every exclusion reason is shown: hidden from portal,
+non-submittable work type, naming mismatch (including the associated work-type
+name), or an associated work-type ID absent from the fetched project work types.
+Use `-Verbose` to display request-to-work-type mappings, the full work-type
+list, and unchanged components.
 
 The script also reads work types (issue types, including subtasks) using the
 same project-key prefix. A request type is valid if a work type in the same
@@ -91,6 +94,32 @@ an unmatched component and its suffixed name exist, the script stops before
 making changes. API failures stop the script, but changes already made are not
 rolled back; rerun after resolving the error.
 
+## Output
+
+Each run displays its mode, source keys and target, followed by short progress
+messages while reading Jira data. The output then shows:
+
+- **Eligible request types** and **Excluded request types**, evaluated per ID.
+- **Planned component changes**: `CREATE`, `RESTORE`, and `RETIRE`.
+  `RETIRE` means rename with the `zzz` suffix, not delete. Each retirement
+  explains that no eligible request type has that component name.
+- **Component results** on live runs: `CREATED`, `RESTORED`, and `RETIRED`
+  appear only after successful API calls.
+- A **Dry-run summary** or **Synchronization summary**, separating
+  request-type record counts from unique desired component names and showing
+  planned action counts, completed action counts (live only), and unchanged
+  components.
+
+Dry runs finish with `No changes made.` Unchanged components are counted but
+listed only with `-Verbose`. Runs with no required changes say
+`(no changes needed)`. A source with zero eligible request types triggers a
+warning when its existing components will be retired; Jira permissions may
+affect the fetched request types.
+
+If an action fails, the script identifies the failed action and reports
+completed changes before rethrowing the error. It stops without printing a
+success summary. Completed changes are not rolled back.
+
 ## Delete stale components
 
 Omit `-Sources` and explicitly provide `-Target` to delete components whose names
@@ -103,7 +132,14 @@ mode does not check request or work types. Use `-DryRun` first:
 
 Without `-DryRun`, matching components with no related issues are permanently
 deleted. Components with related issues are reported and skipped. The issue
-count is checked before each deletion, but a component could be linked to an
-issue between the check and deletion.
+count is checked during planning and rechecked immediately before each live
+deletion, but a component could be linked to an issue between the check and
+deletion. If the recheck finds related issues, that component is retained.
+
+Cleanup displays **Planned cleanup**, including `DELETE` and `KEEP` (with
+related-issue counts), followed by confirmed `DELETED` results on live runs.
+Its summary reports stale component, planned deletion, completed deletion
+(live only), and retained component counts. Failures identify the action and
+completed deletion count without a success summary.
 
 Run the mock-API tests with `.\Test-Sync-JiraComponents.ps1`.

@@ -168,38 +168,97 @@ function Write-Section {
     Write-Host "=== ${Title}: ==="
 }
 
+function Get-ComponentIssueCount {
+    param([string] $Id, [string] $Name)
+    $counts = Read-JiraJson -Path "/rest/api/3/component/$Id/relatedIssueCounts" -ExpectedStart '{'
+    $issueCount = [long] 0
+    if (-not $counts.PSObject.Properties['issueCount'] -or
+        -not [long]::TryParse([string] $counts.issueCount, [ref] $issueCount) -or $issueCount -lt 0) {
+        throw "Jira returned an invalid issue count for component '$Name'."
+    }
+    return $issueCount
+}
+
+Write-Section 'Run'
+if ($DryRun) {
+    Write-Host 'Mode: DRY RUN - no changes will be made'
+}
+else {
+    Write-Host 'Mode: LIVE - changes will be applied'
+}
+if ($cleanup) {
+    Write-Host "Operation: Cleanup | Target: $Target"
+}
+else {
+    Write-Host "Sources: $($sourceKeys -join ', ') | Target: $Target"
+}
+
 # Verify authentication: several Jira endpoints allow anonymous access.
+Write-Host 'Verifying Jira authentication...'
 $me = Read-JiraJson -Path '/rest/api/3/myself' -ExpectedStart '{'
 if ([string]::IsNullOrWhiteSpace($me.accountId)) {
     throw 'Jira did not return an authenticated account.'
 }
 
 if ($cleanup) {
+    Write-Host "Reading components from $Target..."
     $components = Get-TargetComponents
     $staleNames = @($components.Keys | Where-Object { $_.EndsWith('zzz', [StringComparison]::OrdinalIgnoreCase) } | Sort-Object)
-    Write-Section 'Stale components'
+    $deletions = @()
+    $retained = 0
+    $deleted = 0
+    Write-Section 'Planned cleanup'
+    Write-Host 'DELETE permanently removes an unreferenced stale component.'
     if ($staleNames.Count -eq 0) {
         Write-Host '(none)'
     }
     foreach ($name in $staleNames) {
         $id = [Uri]::EscapeDataString([string] $components[$name].id)
-        $counts = Read-JiraJson -Path "/rest/api/3/component/$id/relatedIssueCounts" -ExpectedStart '{'
-        $issueCount = [long] 0
-        if (-not $counts.PSObject.Properties['issueCount'] -or
-            -not [long]::TryParse([string] $counts.issueCount, [ref] $issueCount) -or $issueCount -lt 0) {
-            throw "Jira returned an invalid issue count for component '$name'."
-        }
+        $issueCount = Get-ComponentIssueCount -Id $id -Name $name
         if ($issueCount -gt 0) {
-            Write-Host "SKIP    $name ($issueCount related issues)"
+            Write-Host "KEEP    $name ($issueCount related issues)"
+            $retained++
         }
         else {
-            $prefix = if ($DryRun) { 'DRY RUN ' } else { '' }
-            Write-Host "${prefix}DELETE  $name"
-            if (-not $DryRun) {
-                $null = Invoke-Jira -Method DELETE -Path "/rest/api/3/component/$id"
-            }
+            Write-Host "DELETE  $name"
+            $deletions += [pscustomobject]@{ Name = $name; Id = $id }
         }
     }
+    if (-not $DryRun -and $deletions.Count -gt 0) {
+        Write-Section 'Cleanup results'
+        foreach ($deletion in $deletions) {
+            $name = $deletion.Name
+            $id = $deletion.Id
+            $operation = 'CHECK RELATED ISSUES'
+            try {
+                # Recheck immediately before deleting: issues may have changed since planning.
+                $issueCount = Get-ComponentIssueCount -Id $id -Name $name
+                if ($issueCount -gt 0) {
+                    Write-Host "KEEP    $name ($issueCount related issues; changed since planning)"
+                    $retained++
+                    continue
+                }
+                $operation = 'DELETE'
+                $null = Invoke-Jira -Method DELETE -Path "/rest/api/3/component/$id"
+            }
+            catch {
+                Write-Section 'Cleanup failed'
+                Write-Host "Failed action: $operation $name"
+                Write-Host "Completed: $deleted delete | Retained: $retained"
+                Write-Host 'Stopped. Completed deletions are not rolled back.'
+                throw
+            }
+            $deleted++
+            Write-Host "DELETED $name"
+        }
+    }
+    $summaryTitle = if ($DryRun) { 'Dry-run cleanup summary' } else { 'Cleanup summary' }
+    Write-Section $summaryTitle
+    Write-Host "Stale components: $($staleNames.Count)"
+    Write-Host "Planned: $($deletions.Count) delete"
+    if (-not $DryRun) { Write-Host "Completed: $deleted delete" }
+    Write-Host "Retained: $retained"
+    if ($DryRun) { Write-Host 'No changes made.' } else { Write-Host 'Cleanup completed successfully.' }
     return
 }
 
@@ -209,6 +268,7 @@ $workTypes = @{}
 $canonicalSources = @{}
 $sourceProjects = @()
 foreach ($key in $sourceKeys) {
+    Write-Host "Reading source project $key..."
     $project = Read-JiraJson -Path "/rest/api/3/project/$([Uri]::EscapeDataString($key))" -ExpectedStart '{'
     if (-not $project.id -or -not $project.key -or $project.key -ne $key -or "$($project.id)" -notmatch '^\d+$' -or
         -not $project.PSObject.Properties['projectTypeKey'] -or [string]::IsNullOrWhiteSpace($project.projectTypeKey)) {
@@ -218,8 +278,6 @@ foreach ($key in $sourceKeys) {
     $sourceProjects += $project
 }
 
-Write-Section 'Customer request types'
-if (-not $showAllItems) { Write-Host '(use -Verbose to display all items)' }
 foreach ($project in $sourceProjects) {
     $canonicalKey = [string] $project.key
     if ($project.projectTypeKey -ne 'service_desk') {
@@ -227,6 +285,7 @@ foreach ($project in $sourceProjects) {
         continue
     }
 
+    Write-Host "Reading request types from $canonicalKey..."
     $serviceDesk = [Uri]::EscapeDataString("projectKey:$canonicalKey")
     $start = 0
     $count = 0
@@ -257,12 +316,10 @@ foreach ($project in $sourceProjects) {
             $requestTypes += [pscustomobject]@{
                 Id = [string] $requestType.id
                 Name = $name
+                ProjectKey = $canonicalKey
+                WorkTypeId = [string] $requestType.issueTypeId
                 WorkTypeKey = '{0}:{1}' -f $canonicalKey, $requestType.issueTypeId
                 Hidden = $hidden
-            }
-            if ($showAllItems) {
-                $label = if ($hidden) { ' (hidden from portal; excluded from sync)' } else { '' }
-                Write-Host "$name$label"
             }
         }
         if (-not $page.isLastPage -and $values.Count -eq 0) {
@@ -276,69 +333,78 @@ foreach ($project in $sourceProjects) {
     }
 }
 
-Write-Section 'Work types'
-if (-not $showAllItems) { Write-Host '(use -Verbose to display all items)' }
 foreach ($project in $sourceProjects) {
     $canonicalKey = [string] $project.key
+    Write-Host "Reading work types from $canonicalKey..."
     $types = @(Read-JiraJson -Path "/rest/api/3/issuetype/project?projectId=$($project.id)" -ExpectedStart '[')
     foreach ($type in $types) {
         if ($null -eq $type -or [string]::IsNullOrWhiteSpace($type.name) -or
             -not $type.PSObject.Properties['id'] -or [string]::IsNullOrWhiteSpace([string] $type.id)) {
             throw "Source '$canonicalKey' returned a work type without a name or ID."
         }
-        $name = '{0}:{1}' -f $canonicalKey, $type.name
         $workTypeKey = '{0}:{1}' -f $canonicalKey, $type.id
         if ($workTypes.ContainsKey($workTypeKey)) {
             throw "Source '$canonicalKey' returned duplicate work type ID '$($type.id)'."
         }
         $workTypes[$workTypeKey] = $type
-        if ($showAllItems) { Write-Host $name }
     }
 }
 
-Write-Section 'Customer request types missing matching work types'
-$invalidCount = 0
-$matchedRequestTypes = @()
+$eligibleRequestTypes = @()
+$excludedRequestTypes = @()
 foreach ($requestType in @($requestTypes | Sort-Object Name, Id)) {
     $name = $requestType.Name
-    $hidden = $requestType.Hidden
-    $label = if ($hidden) { ' (hidden from portal; excluded from sync)' } else { '' }
-    $valid = $false
+    $reasons = @()
+    $workTypeName = '(not found)'
+    if ($requestType.Hidden) { $reasons += 'Hidden from portal' }
     if ($workTypes.ContainsKey($requestType.WorkTypeKey)) {
         $workType = $workTypes[$requestType.WorkTypeKey]
+        $workTypeName = [string] $workType.name
         if ($workType.name -eq 'ESD: Non-Submittable') {
-            $label += ' (ESD: Non-Submittable; excluded from sync)'
+            $reasons += 'Associated work type is ESD: Non-Submittable'
         }
-        else {
-            $projectPrefix = $name.Substring(0, $name.IndexOf(':') + 1)
-            $valid = ($projectPrefix + $workType.name).StartsWith($name, [StringComparison]::OrdinalIgnoreCase)
-        }
-    }
-    if ($valid) {
-        $matchedRequestTypes += "$name$label"
-        if (-not $hidden) {
-            $desired[$name] = $true
+        elseif (-not ("$($requestType.ProjectKey):" + $workType.name).StartsWith($name, [StringComparison]::OrdinalIgnoreCase)) {
+            $reasons += "Associated work type '$workTypeName' does not start with the request-type name"
         }
     }
     else {
-        Write-Host "$name$label"
-        $invalidCount++
+        $reasons += "Associated work type ID '$($requestType.WorkTypeId)' is absent from fetched project work types"
     }
-}
-if ($invalidCount -eq 0) {
-    Write-Host '(none)'
-}
-
-Write-Section 'Customer request types with matching work types'
-if ($matchedRequestTypes.Count -eq 0) {
-    Write-Host '(none)'
-}
-else {
-    foreach ($entry in $matchedRequestTypes) {
-        Write-Host $entry
+    if ($showAllItems) {
+        Write-Verbose "$name [$($requestType.Id)] -> $workTypeName [$($requestType.WorkTypeId)] | Hidden: $($requestType.Hidden)"
+    }
+    if ($reasons.Count -eq 0) {
+        $eligibleRequestTypes += $requestType
+        $desired[$name] = $true
+    }
+    else {
+        $excludedRequestTypes += [pscustomobject]@{ Name = $name; Id = $requestType.Id; Reasons = $reasons }
     }
 }
 
+if ($showAllItems) {
+    Write-Section 'Work types'
+    foreach ($key in @($workTypes.Keys | Sort-Object)) {
+        Write-Host "$key - $($workTypes[$key].name)"
+    }
+    if ($workTypes.Count -eq 0) { Write-Host '(none)' }
+}
+Write-Section 'Eligible request types'
+foreach ($requestType in $eligibleRequestTypes) {
+    Write-Host "$($requestType.Name) [$($requestType.Id)]"
+}
+if ($eligibleRequestTypes.Count -eq 0) { Write-Host '(none)' }
+
+Write-Section 'Excluded request types'
+foreach ($requestType in $excludedRequestTypes) {
+    Write-Host "$($requestType.Name) [$($requestType.Id)]"
+    foreach ($reason in $requestType.Reasons) {
+        Write-Host "  Reason: $reason"
+    }
+}
+if ($excludedRequestTypes.Count -eq 0) { Write-Host '(none)' }
+
+Write-Host "Reading components from $Target..."
 $components = Get-TargetComponents
 
 # Plan and validate every change before issuing any write requests.
@@ -367,29 +433,68 @@ foreach ($name in @($components.Keys | Sort-Object)) {
     $actions += [pscustomobject]@{ Kind = 'Retire'; Name = $name; Id = $components[$name].id; NewName = $newName }
 }
 
-Write-Host ''
-Write-Host '=== Syncing ==='
-foreach ($action in $actions) {
-    if ($action.Kind -eq 'Skip') {
-        Write-Host "SKIP    $($action.Name)"
-        continue
-    }
-    $prefix = if ($DryRun) { 'DRY RUN ' } else { '' }
-    if ($action.Kind -eq 'Create') {
-        Write-Host "${prefix}CREATE  $($action.Name)"
-        if (-not $DryRun) {
-            $null = Invoke-Jira -Method POST -Path '/rest/api/3/component' -Body @{
-                name = $action.Name
-                project = $Target
-                leadAccountId = $me.accountId
-                assigneeType = 'COMPONENT_LEAD'
-            }
-        }
-    }
-    else {
-        Write-Host "${prefix}$($action.Kind.ToUpper()) $($action.Name) -> $($action.NewName)"
-        if (-not $DryRun) {
-            $null = Invoke-Jira -Method PUT -Path "/rest/api/3/component/$([Uri]::EscapeDataString([string] $action.Id))" -Body @{ name = $action.NewName }
-        }
+$planned = @{ Create = 0; Restore = 0; Retire = 0; Skip = 0 }
+$completed = @{ Create = 0; Restore = 0; Retire = 0 }
+foreach ($action in $actions) { $planned[$action.Kind]++ }
+foreach ($key in $sourceKeys) {
+    $sourceRetirements = @($actions | Where-Object { $_.Kind -eq 'Retire' -and $_.Name.StartsWith("${key}:", [StringComparison]::OrdinalIgnoreCase) })
+    $sourceEligible = @($eligibleRequestTypes | Where-Object { $_.ProjectKey -eq $key })
+    if ($sourceEligible.Count -eq 0 -and $sourceRetirements.Count -gt 0) {
+        Write-Warning "Source '$key' has zero eligible request types; $($sourceRetirements.Count) existing components will be marked stale. Jira permissions may affect the fetched request types. Review -DryRun before applying changes."
     }
 }
+Write-Section 'Planned component changes'
+Write-Host 'RETIRE renames a component with the zzz suffix; it does not delete it.'
+foreach ($action in $actions) {
+    if ($action.Kind -eq 'Skip') {
+        if ($showAllItems) { Write-Host "KEEP    $($action.Name) (unchanged)" }
+        continue
+    }
+    $description = $action.Name
+    if ($action.Kind -ne 'Create') { $description += " -> $($action.NewName)" }
+    Write-Host ('{0,-8}{1}' -f $action.Kind.ToUpper(), $description)
+    if ($action.Kind -eq 'Retire') { Write-Host '        Reason: No eligible request type with this name' }
+}
+$changeCount = $planned.Create + $planned.Restore + $planned.Retire
+if ($changeCount -eq 0) { Write-Host '(no changes needed)' }
+if (-not $DryRun -and $changeCount -gt 0) {
+    Write-Section 'Component results'
+    foreach ($action in $actions) {
+        if ($action.Kind -eq 'Skip') { continue }
+        try {
+            if ($action.Kind -eq 'Create') {
+                $null = Invoke-Jira -Method POST -Path '/rest/api/3/component' -Body @{
+                    name = $action.Name
+                    project = $Target
+                    leadAccountId = $me.accountId
+                    assigneeType = 'COMPONENT_LEAD'
+                }
+            }
+            else {
+                $null = Invoke-Jira -Method PUT -Path "/rest/api/3/component/$([Uri]::EscapeDataString([string] $action.Id))" -Body @{ name = $action.NewName }
+            }
+        }
+        catch {
+            Write-Section 'Synchronization failed'
+            Write-Host "Failed action: $($action.Kind.ToUpper()) $($action.Name)"
+            Write-Host "Completed: $($completed.Create) create, $($completed.Restore) restore, $($completed.Retire) retire"
+            Write-Host 'Stopped. Completed changes are not rolled back.'
+            throw
+        }
+        $completed[$action.Kind]++
+        $label = switch ($action.Kind) { 'Create' { 'CREATED' } 'Restore' { 'RESTORED' } 'Retire' { 'RETIRED' } }
+        $description = $action.Name
+        if ($action.Kind -ne 'Create') { $description += " -> $($action.NewName)" }
+        Write-Host ('{0,-9}{1}' -f $label, $description)
+    }
+}
+$summaryTitle = if ($DryRun) { 'Dry-run summary' } else { 'Synchronization summary' }
+Write-Section $summaryTitle
+Write-Host "Request types: $($eligibleRequestTypes.Count) eligible records, $($excludedRequestTypes.Count) excluded records"
+Write-Host "Desired components: $($desired.Count) unique names"
+Write-Host "Planned: $($planned.Create) create, $($planned.Restore) restore, $($planned.Retire) retire"
+if (-not $DryRun) {
+    Write-Host "Completed: $($completed.Create) create, $($completed.Restore) restore, $($completed.Retire) retire"
+}
+Write-Host "Unchanged: $($planned.Skip)"
+if ($DryRun) { Write-Host 'No changes made.' } else { Write-Host 'Synchronization completed successfully.' }
