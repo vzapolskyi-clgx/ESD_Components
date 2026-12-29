@@ -204,8 +204,8 @@ if ($cleanup) {
 }
 
 $desired = @{}
-$requestTypes = @{}
-$workTypes = @()
+$requestTypes = @()
+$workTypes = @{}
 $canonicalSources = @{}
 $sourceProjects = @()
 foreach ($key in $sourceKeys) {
@@ -242,6 +242,10 @@ foreach ($project in $sourceProjects) {
                 throw "Jira returned a request type without a name for '$canonicalKey'."
             }
             $name = '{0}:{1}' -f $canonicalKey, $requestType.name
+            if (-not $requestType.PSObject.Properties['id'] -or [string]::IsNullOrWhiteSpace([string] $requestType.id) -or
+                -not $requestType.PSObject.Properties['issueTypeId'] -or [string]::IsNullOrWhiteSpace([string] $requestType.issueTypeId)) {
+                throw "Jira returned a request type without an ID or associated work type ID for '$name'."
+            }
             if (-not $requestType.PSObject.Properties['groupIds'] -or $requestType.groupIds -isnot [array] -or
                 @($requestType.groupIds | Where-Object { [string]::IsNullOrWhiteSpace([string] $_) }).Count -gt 0) {
                 throw "Jira returned invalid portal group information for request type '$name'."
@@ -250,10 +254,12 @@ foreach ($project in $sourceProjects) {
             if ($name.EndsWith('zzz', [StringComparison]::OrdinalIgnoreCase)) {
                 throw "Customer request type '$name' ends in the reserved stale suffix 'zzz'."
             }
-            if ($requestTypes.ContainsKey($name) -and $requestTypes[$name] -ne $hidden) {
-                throw "Request type '$name' has conflicting portal visibility."
+            $requestTypes += [pscustomobject]@{
+                Id = [string] $requestType.id
+                Name = $name
+                WorkTypeKey = '{0}:{1}' -f $canonicalKey, $requestType.issueTypeId
+                Hidden = $hidden
             }
-            $requestTypes[$name] = $hidden
             if ($showAllItems) {
                 $label = if ($hidden) { ' (hidden from portal; excluded from sync)' } else { '' }
                 Write-Host "$name$label"
@@ -276,30 +282,40 @@ foreach ($project in $sourceProjects) {
     $canonicalKey = [string] $project.key
     $types = @(Read-JiraJson -Path "/rest/api/3/issuetype/project?projectId=$($project.id)" -ExpectedStart '[')
     foreach ($type in $types) {
-        if ($null -eq $type -or [string]::IsNullOrWhiteSpace($type.name)) {
-            throw "Source '$canonicalKey' returned a work type without a name."
+        if ($null -eq $type -or [string]::IsNullOrWhiteSpace($type.name) -or
+            -not $type.PSObject.Properties['id'] -or [string]::IsNullOrWhiteSpace([string] $type.id)) {
+            throw "Source '$canonicalKey' returned a work type without a name or ID."
         }
         $name = '{0}:{1}' -f $canonicalKey, $type.name
-        $workTypes += $name
+        $workTypeKey = '{0}:{1}' -f $canonicalKey, $type.id
+        if ($workTypes.ContainsKey($workTypeKey)) {
+            throw "Source '$canonicalKey' returned duplicate work type ID '$($type.id)'."
+        }
+        $workTypes[$workTypeKey] = $type
         if ($showAllItems) { Write-Host $name }
     }
 }
 
 Write-Section 'Customer request types missing matching work types'
 $invalidCount = 0
-$matchedRequestTypes = @{}
-foreach ($name in @($requestTypes.Keys | Sort-Object)) {
-    $hidden = $requestTypes[$name]
+$matchedRequestTypes = @()
+foreach ($requestType in @($requestTypes | Sort-Object Name, Id)) {
+    $name = $requestType.Name
+    $hidden = $requestType.Hidden
     $label = if ($hidden) { ' (hidden from portal; excluded from sync)' } else { '' }
     $valid = $false
-    foreach ($workType in $workTypes) {
-        if ($workType.StartsWith($name, [StringComparison]::OrdinalIgnoreCase)) {
-            $valid = $true
-            break
+    if ($workTypes.ContainsKey($requestType.WorkTypeKey)) {
+        $workType = $workTypes[$requestType.WorkTypeKey]
+        if ($workType.name -eq 'ESD: Non-Submittable') {
+            $label += ' (ESD: Non-Submittable; excluded from sync)'
+        }
+        else {
+            $projectPrefix = $name.Substring(0, $name.IndexOf(':') + 1)
+            $valid = ($projectPrefix + $workType.name).StartsWith($name, [StringComparison]::OrdinalIgnoreCase)
         }
     }
     if ($valid) {
-        $matchedRequestTypes[$name] = $hidden
+        $matchedRequestTypes += "$name$label"
         if (-not $hidden) {
             $desired[$name] = $true
         }
@@ -318,9 +334,8 @@ if ($matchedRequestTypes.Count -eq 0) {
     Write-Host '(none)'
 }
 else {
-    foreach ($name in @($matchedRequestTypes.Keys | Sort-Object)) {
-        $label = if ($matchedRequestTypes[$name]) { ' (hidden from portal; excluded from sync)' } else { '' }
-        Write-Host "$name$label"
+    foreach ($entry in $matchedRequestTypes) {
+        Write-Host $entry
     }
 }
 

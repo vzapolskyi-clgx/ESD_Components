@@ -22,6 +22,7 @@ function Reset-Fixture {
         }
         projectTypes = @{ ABC = 'service_desk'; DEF = 'software' }
         requestTypes = @{ ABC = @('Bug', 'New', 'Return', 'Missing') }
+        requestTypeRecords = @{}
         hiddenRequestTypes = @()
         missingGroupIds = @()
         issueCounts = @{ '3' = 0; '5' = 2; '9' = 0 }
@@ -77,8 +78,24 @@ function Invoke-WebRequest {
             $key = $Matches[1]
             $start = [int] $Matches[2]
             $items = @($global:JiraSyncTestFixture.requestTypes[$key])
+            if ($global:JiraSyncTestFixture.requestTypeRecords.ContainsKey($key)) {
+                $items = @($global:JiraSyncTestFixture.requestTypeRecords[$key])
+            }
+            $projectId = if ($key -eq 'ABC') { '1' } else { '2' }
+            $workNames = @($global:JiraSyncTestFixture.types[$projectId])
+            $index = $start
             $values = @($items | Select-Object -Skip $start -First 2 | ForEach-Object {
-                $item = @{ name = $_ }
+                $index++
+                if ($_ -is [hashtable]) {
+                    return $_
+                }
+                $item = @{ id = [string] $index; name = $_; issueTypeId = '99999' }
+                for ($i = 0; $i -lt $workNames.Count; $i++) {
+                    if ($workNames[$i].StartsWith([string] $_, [StringComparison]::OrdinalIgnoreCase)) {
+                        $item.issueTypeId = [string] ($i + 1)
+                        break
+                    }
+                }
                 $fullName = "${key}:$_"
                 if ($global:JiraSyncTestFixture.missingGroupIds -notcontains $fullName) {
                     if ($global:JiraSyncTestFixture.hiddenRequestTypes -contains $fullName) {
@@ -94,7 +111,11 @@ function Invoke-WebRequest {
         }
         elseif ($path -match '^/rest/api/3/issuetype/project\?projectId=([12])$') {
             $id = $Matches[1]
-            $result = @($global:JiraSyncTestFixture.types[$id] | ForEach-Object { @{ name = $_ } })
+            $index = 0
+            $result = @($global:JiraSyncTestFixture.types[$id] | ForEach-Object {
+                $index++
+                @{ id = [string] $index; name = $_ }
+            })
             $json = ConvertTo-Json -InputObject $result -Depth 10 -Compress
             return [pscustomobject]@{ Content = $json }
         }
@@ -171,7 +192,7 @@ function Assert-True {
 
 Reset-Fixture
 $output = @(Run-Sync -DryRun 6>&1 | ForEach-Object { "$_" })
-foreach ($line in @('=== Customer request types: ===', '=== Work types: ===', '=== Customer request types missing matching work types: ===', '=== Valid customer request types: ===', '=== Syncing ===', 'DEF: (not a service project)')) {
+foreach ($line in @('=== Customer request types: ===', '=== Work types: ===', '=== Customer request types missing matching work types: ===', '=== Customer request types with matching work types: ===', '=== Syncing ===', 'DEF: (not a service project)')) {
     Assert-True ($output -contains $line) "Missing expected request type output: $line"
 }
 $crtStart = [Array]::IndexOf([string[]] $output, '=== Customer request types: ===')
@@ -211,7 +232,7 @@ Reset-Fixture
 $global:JiraSyncTestFixture.hiddenRequestTypes = @('ABC:Bug', 'ABC:New', 'ABC:Return', 'ABC:Missing')
 $output = @(Run-Sync -DryRun -ShowDetails 6>&1 | ForEach-Object { "$_" })
 $workStart = [Array]::IndexOf([string[]] $output, '=== Work types: ===')
-$validStart = [Array]::IndexOf([string[]] $output, '=== Valid customer request types: ===')
+$validStart = [Array]::IndexOf([string[]] $output, '=== Customer request types with matching work types: ===')
 $syncStart = [Array]::IndexOf([string[]] $output, '=== Syncing ===')
 Assert-True ($output[0..($workStart - 1)] -contains 'ABC:Bug (hidden from portal; excluded from sync)') 'Verbose request type list must label hidden types.'
 Assert-True ($output[($validStart + 1)..($syncStart - 1)] -contains 'ABC:New (hidden from portal; excluded from sync)') 'Matched hidden types must be labeled in the valid section.'
@@ -240,6 +261,61 @@ $failed = $false
 try { Run-Sync } catch { $failed = $_.Exception.Message -like '*invalid portal group information*' }
 Assert-True $failed 'Missing portal group information must fail.'
 Assert-True ($global:JiraSyncTestFixture.writes.Count -eq 0) 'Missing portal group information must not cause writes.'
+
+foreach ($reverse in @($false, $true)) {
+    Reset-Fixture
+    $global:JiraSyncTestFixture.types['1'] = @('ESD: Non-Submittable', 'Move Request Task')
+    $records = @(
+        @{ id = '7242'; name = 'Move Request'; issueTypeId = '1'; groupIds = @('12') }
+        @{ id = '6084'; name = 'Move Request'; issueTypeId = '2'; groupIds = @() }
+    )
+    if ($reverse) { [Array]::Reverse($records) }
+    $global:JiraSyncTestFixture.requestTypeRecords.ABC = $records
+    $global:JiraSyncTestFixture.components += [pscustomobject]@{ id = '8'; name = 'ABC:Move Request' }
+    $output = @(Run-Sync -DryRun 6>&1 | ForEach-Object { "$_" })
+    Assert-True ($output -contains 'ABC:Move Request (ESD: Non-Submittable; excluded from sync)') 'Non-submittable associations must be reported as excluded.'
+    Assert-True ($output -contains 'ABC:Move Request (hidden from portal; excluded from sync)') 'The hidden duplicate must be evaluated independently.'
+    Assert-True ($output -contains 'DRY RUN RETIRE ABC:Move Request -> ABC:Move Requestzzz') 'Ineligible duplicates must retire the component regardless of ordering.'
+    Run-Sync
+    $names = @($global:JiraSyncTestFixture.components | ForEach-Object { $_.name })
+    Assert-True ($names -contains 'ABC:Move Requestzzz' -and $names -notcontains 'ABC:Move Request') 'Ineligible duplicate request types must not keep an active component.'
+
+    $global:JiraSyncTestFixture.requestTypeRecords.ABC += @(
+        @{ id = '8000'; name = 'Move Request'; issueTypeId = '2'; groupIds = @('12') }
+        @{ id = '8001'; name = 'Move Request'; issueTypeId = '2'; groupIds = @('12') }
+    )
+    $global:JiraSyncTestFixture.writes = @()
+    Run-Sync
+    $names = @($global:JiraSyncTestFixture.components | ForEach-Object { $_.name })
+    Assert-True ($names -contains 'ABC:Move Request' -and $names -notcontains 'ABC:Move Requestzzz') 'One eligible duplicate must restore the component, even across pages.'
+    Assert-True ($global:JiraSyncTestFixture.writes.Count -eq 1) 'Eligible duplicates must produce only one component action.'
+}
+
+Reset-Fixture
+$global:JiraSyncTestFixture.requestTypeRecords.ABC = @(
+    @{ id = '10'; name = 'Bug'; issueTypeId = '2'; groupIds = @('12') }
+)
+$output = @(Run-Sync -DryRun 6>&1 | ForEach-Object { "$_" })
+Assert-True ($output -contains 'DRY RUN RETIRE ABC:Bug -> ABC:Bugzzz') 'An unrelated matching work type must not validate the actual association.'
+
+Reset-Fixture
+$global:JiraSyncTestFixture.types['1'] = @('ESD: Non-Submittable Task', 'ESD: Non-Submittable')
+$global:JiraSyncTestFixture.requestTypeRecords.ABC = @(
+    @{ id = '10'; name = 'ESD: Non-Submittable'; issueTypeId = '2'; groupIds = @('12') }
+)
+$output = @(Run-Sync -DryRun 6>&1 | ForEach-Object { "$_" })
+Assert-True ($output -notcontains 'DRY RUN CREATE  ABC:ESD: Non-Submittable') 'Non-submittable must be excluded even if its name matches the request type.'
+
+foreach ($missingProperty in @('id', 'issueTypeId')) {
+    Reset-Fixture
+    $record = @{ id = '10'; name = 'Bug'; issueTypeId = '1'; groupIds = @('12') }
+    $record.Remove($missingProperty)
+    $global:JiraSyncTestFixture.requestTypeRecords.ABC = @($record)
+    $failed = $false
+    try { Run-Sync } catch { $failed = $_.Exception.Message -like '*without an ID or associated work type ID*' }
+    Assert-True $failed "Missing request type $missingProperty must fail explicitly."
+    Assert-True ($global:JiraSyncTestFixture.writes.Count -eq 0) 'Missing request type IDs must fail before writes.'
+}
 
 Reset-Fixture
 $global:JiraSyncTestFixture.components = @()

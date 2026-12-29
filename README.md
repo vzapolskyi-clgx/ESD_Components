@@ -47,9 +47,11 @@ are always displayed.
 
 The script also reads work types (issue types, including subtasks) using the
 same project-key prefix. A request type is valid if a work type in the same
-source starts with its full prefixed name, case-insensitively. For example,
+source, associated with that request type by `issueTypeId`, starts with its
+full prefixed name, case-insensitively. For example,
 `ABC:Help` matches `ABC:Help Epic` or `ABC:Help Task`. Request types without a
 match are printed and excluded from synchronization.
+Request types associated with `ESD: Non-Submittable` are always excluded.
 
 Request types without portal groups are labeled **hidden from portal** and
 excluded from synchronization, even when they have a matching work type. Jira
@@ -63,6 +65,10 @@ Previously suffixed components are restored when their request type becomes
 visible and matched again. A component for a newly hidden request type is
 marked stale. Components belonging to other sources are untouched. Names are
 compared case-insensitively.
+Request types are evaluated individually by ID before eligible component names
+are deduplicated. Same-named request types may have different portal visibility
+or associated work types; a component is desired if at least one is eligible.
+If none is eligible, an existing component is marked stale.
 
 **A source with no valid request types has an empty desired set:** its unmatched
 components are marked stale, including when it is a non-service project, has no
